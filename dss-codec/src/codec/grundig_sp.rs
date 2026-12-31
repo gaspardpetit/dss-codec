@@ -100,8 +100,8 @@ impl GrundigSpDecoder {
             gains[sf] = fr.read(5) as usize;
             fixed31[sf] = fr.read(31) as u32;
             pulses[sf][0] = fr.read(6) as usize;
-            for k in 1..8 {
-                pulses[sf][k] = fr.read(3) as usize;
+            for pulse in &mut pulses[sf][1..] {
+                *pulse = fr.read(3) as usize;
             }
         }
 
@@ -212,9 +212,7 @@ impl GrundigSpDecoder {
         for i in 0..115 {
             self.hist[i] = self.hist[i + 72];
         }
-        for i in 0..72 {
-            self.hist[115 + i] = out[i];
-        }
+        self.hist[115..187].copy_from_slice(out);
     }
 
     fn lattice(&mut self, exc: &[f64; SUBLEN], refl: &[f64; ORDER]) -> [f64; SUBLEN] {

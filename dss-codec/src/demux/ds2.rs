@@ -8,6 +8,7 @@ use crate::error::{DecodeError, Result};
 const DS2_HEADER_SIZE: usize = 0x600;
 const DS2_BLOCK_SIZE: usize = 512;
 const DS2_BLOCK_HEADER_SIZE: usize = 6;
+const DS2_AUDIO_SCAN_LIMIT: usize = 0x10000;
 const DSS_SP_PACKET_SIZE: usize = 42;
 const DS2_QP_FRAME_SIZE: usize = 56;
 const DS2_QP7_PACKET_SHORT_SIZE: usize = 12;
@@ -48,7 +49,7 @@ pub(crate) fn detect_ds2_audio_start(data: &[u8]) -> usize {
     let scan_end = data
         .len()
         .saturating_sub(DS2_BLOCK_HEADER_SIZE)
-        .min(0x10000);
+        .min(DS2_AUDIO_SCAN_LIMIT);
     let mut best_start = None;
     let mut best_score = 0usize;
 
@@ -99,6 +100,37 @@ pub(crate) fn detect_ds2_format_type(data: &[u8], header_size: usize) -> u8 {
     0
 }
 
+/// Determine the format type from the first bytes of a DS2 file.
+///
+/// Returns `None` until the answer can no longer change as more data arrives:
+/// the audio start must be settled and a complete block carrying frames must
+/// be present. When this returns a value, `detect_ds2_audio_start` and
+/// `detect_ds2_format_type` give the same result for the prefix as they do for
+/// the whole file.
+pub(crate) fn detect_ds2_format_type_in_prefix(data: &[u8]) -> Option<u8> {
+    let header_size = detect_ds2_audio_start(data);
+    if data.first() == Some(&0x07) {
+        // A run of four audio blocks ends the scan early. Otherwise a better
+        // candidate may still follow until the whole scan window is present.
+        let run = data
+            .get(header_size..)?
+            .chunks(DS2_BLOCK_SIZE)
+            .take(4)
+            .filter(|block| is_ds2_audio_block_header(block))
+            .count();
+        if run < 4 && data.len() < DS2_AUDIO_SCAN_LIMIT + 16 * DS2_BLOCK_SIZE {
+            return None;
+        }
+    }
+
+    data.get(header_size..)?
+        .as_chunks::<DS2_BLOCK_SIZE>()
+        .0
+        .iter()
+        .find(|block| block[2] > 0)
+        .map(|block| block[4])
+}
+
 /// Demux a DS2 file.
 /// Returns (frame_data, total_frames, is_qp).
 /// For SP: frame_data is a Vec<Vec<u8>> of packets.
@@ -110,6 +142,9 @@ pub fn demux_ds2(data: &[u8]) -> Result<DemuxedDs2> {
 
     let header_size = detect_ds2_audio_start(data);
     let num_blocks = data.len().saturating_sub(header_size) / DS2_BLOCK_SIZE;
+    if num_blocks == 0 {
+        return Err(DecodeError::Truncated("DS2 audio block".to_string()));
+    }
     let format_type = detect_ds2_format_type(data, header_size);
 
     let mut total_frames: usize = 0;
@@ -319,6 +354,7 @@ pub enum DemuxedDs2 {
 }
 
 pub(crate) struct Ds2SpStreamDemuxer {
+    header_size: usize,
     header_complete: bool,
     block_buf: Vec<u8>,
     stream_buf: Vec<u8>,
@@ -329,8 +365,10 @@ pub(crate) struct Ds2SpStreamDemuxer {
 }
 
 impl Ds2SpStreamDemuxer {
-    pub(crate) fn new() -> Self {
+    /// `header_size` is the audio start found by `detect_ds2_audio_start`.
+    pub(crate) fn new(header_size: usize) -> Self {
         Self {
+            header_size,
             header_complete: false,
             block_buf: Vec::new(),
             stream_buf: Vec::new(),
@@ -346,11 +384,11 @@ impl Ds2SpStreamDemuxer {
         let mut offset = 0;
 
         if !self.header_complete {
-            let needed = DS2_HEADER_SIZE.saturating_sub(self.block_buf.len());
+            let needed = self.header_size.saturating_sub(self.block_buf.len());
             let take = needed.min(data.len());
             self.block_buf.extend_from_slice(&data[..take]);
             offset += take;
-            if self.block_buf.len() < DS2_HEADER_SIZE {
+            if self.block_buf.len() < self.header_size {
                 return Ok(frames);
             }
             self.header_complete = true;
@@ -527,7 +565,7 @@ mod tests {
             _ => panic!("expected DS2 SP packets"),
         };
 
-        let mut demuxer = Ds2SpStreamDemuxer::new();
+        let mut demuxer = Ds2SpStreamDemuxer::new(DS2_HEADER_SIZE);
         let mut actual = Vec::new();
         for chunk in data.chunks(137) {
             actual.extend(demuxer.push(chunk).unwrap());
@@ -553,6 +591,17 @@ mod tests {
         assert_eq!(total, 14);
         assert_eq!(packets.len(), 14);
         assert!(packets.iter().all(|p| p.len() == DSS_SP_PACKET_SIZE));
+    }
+
+    #[test]
+    fn test_ds2_demux_without_complete_block_is_an_error() {
+        let data = make_ds2_file(0, 1, 0x10);
+        for len in [4, DS2_HEADER_SIZE, data.len() - 1] {
+            assert!(matches!(
+                demux_ds2(&data[..len]),
+                Err(DecodeError::Truncated(_))
+            ));
+        }
     }
 
     #[test]

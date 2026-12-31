@@ -180,3 +180,57 @@ fn test_decode_grundig_digta7_qp7_regression() {
     }
     assert_eq!(hash, 0x0c0aa0026493baa9);
 }
+
+/// Decode through the public streaming API in chunks of `chunk_size` bytes.
+fn decode_streamed(data: &[u8], chunk_size: usize) -> (dss_codec::demux::AudioFormat, Vec<f64>) {
+    let mut decoder = dss_codec::streaming::StreamingDecoder::new();
+    let mut samples = Vec::new();
+    for chunk in data.chunks(chunk_size) {
+        samples.extend(decoder.push(chunk).unwrap());
+    }
+    samples.extend(decoder.finish().unwrap());
+    (decoder.format().unwrap(), samples)
+}
+
+#[test]
+fn test_streaming_qp_matches_batch_for_any_chunk_size() {
+    let qp7 = include_bytes!("fixtures/grundig_digta7_qp7.ds2").to_vec();
+    let encrypted = include_bytes!("fixtures/encrypted_aes128.ds2");
+    let qp = dss_codec::decrypt_to_bytes(encrypted, Some(b"1234")).unwrap();
+
+    for data in [qp7, qp] {
+        let expected = dss_codec::decode_to_buffer(&data).unwrap();
+        for chunk_size in [100, 1000, 2000, 4096] {
+            let (format, samples) = decode_streamed(&data, chunk_size);
+            assert_eq!(format, expected.format, "chunk size {chunk_size}");
+            assert!(samples == expected.samples, "chunk size {chunk_size}");
+        }
+    }
+}
+
+/// A DS2 SP file whose audio blocks start at `audio_start`. The region before
+/// them is filled with non-zero bytes, like the index table in real files.
+fn make_ds2_sp_file(magic: &[u8; 4], audio_start: usize) -> Vec<u8> {
+    let mut data = vec![0x47u8; audio_start];
+    data[..4].copy_from_slice(magic);
+    for block in 0..6u32 {
+        // 506 payload bytes hold just over 12 frames of 42/40 bytes.
+        data.extend_from_slice(&[0x0f, 0x03, 12, 0xff, 0x00, 0xff]);
+        data.extend((0..506u32).map(|i| ((i + 506 * block).wrapping_mul(2_654_435_761) >> 24) as u8));
+    }
+    data
+}
+
+#[test]
+fn test_ds2_sp_audio_start_after_index_table() {
+    let plain = dss_codec::decode_to_buffer(&make_ds2_sp_file(b"\x03ds2", 0x600)).unwrap();
+    assert_eq!(plain.samples.len(), 6 * 12 * 288);
+
+    let shifted = make_ds2_sp_file(b"\x07ds2", 0xe00);
+    let buf = dss_codec::decode_to_buffer(&shifted).unwrap();
+    assert_eq!(buf.format, dss_codec::demux::AudioFormat::Ds2Sp);
+    assert!(buf.samples == plain.samples);
+
+    let (_, streamed) = decode_streamed(&shifted, 1000);
+    assert!(streamed == plain.samples);
+}

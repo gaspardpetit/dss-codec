@@ -54,7 +54,7 @@ dss-decode --decrypt --password 1234 recording.DS2
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-O, --output-file` | Output file path (single input) | `<input>.wav` |
-| `-f, --format` | Output format | `wav` |
+| `-f, --format` | Output format (only `wav`) | `wav` |
 | `-r, --rate` | Output sample rate in Hz | Native rate |
 | `-b, --bits` | Bit depth: 16, 24, or 32 | 16 |
 | `-c, --channels` | 1 (mono) or 2 (stereo) | 1 |
@@ -205,7 +205,7 @@ FFmpeg's built-in `dss_sp` decoder does **not** work for DS2 files. The Olympus 
 - [clap](https://crates.io/crates/clap) 4 — CLI argument parsing
 - [thiserror](https://crates.io/crates/thiserror) 2 — Error types
 - [hound](https://crates.io/crates/hound) 3 — WAV file I/O
-- [rubato](https://crates.io/crates/rubato) 0.16 — Sample rate conversion
+- [rubato](https://crates.io/crates/rubato) 5.2 — Sample rate conversion
 
 ## License
 

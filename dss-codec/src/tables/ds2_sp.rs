@@ -1,5 +1,5 @@
-/// DS2 SP reflection coefficient codebook (14 coefficients).
-/// Extracted from DssDecoder.dll via Ghidra + ds2_lsp_codebook.npz.
+//! DS2 SP reflection coefficient codebook (14 coefficients).
+//! Extracted from DssDecoder.dll via Ghidra + ds2_lsp_codebook.npz.
 
 pub const SP_CODEBOOK_0: [f64; 32] = [
     -9.964_896_440_505_98e-1, -9.944748282432558e-01, -9.922735691070556e-01,

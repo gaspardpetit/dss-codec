@@ -1,5 +1,5 @@
-/// DS2 quantization tables for pitch gain, excitation gain, and pulse amplitude.
-/// Extracted from DssDecoder.dll / AudioSDK DLL via Ghidra.
+//! DS2 quantization tables for pitch gain, excitation gain, and pulse amplitude.
+//! Extracted from DssDecoder.dll / AudioSDK DLL via Ghidra.
 
 // =============================================================================
 // SP Tables

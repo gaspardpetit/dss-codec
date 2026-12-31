@@ -3,10 +3,11 @@
 /// Handles empty blocks (frame_count=0) by only including continuation bytes
 /// from empty block payloads, and resetting swap state at block group boundaries.
 use crate::error::{DecodeError, Result};
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 
 const DSS_BLOCK_SIZE: usize = 512;
 const DSS_BLOCK_HEADER_SIZE: usize = 6;
+const DSS_BLOCK_PAYLOAD: usize = DSS_BLOCK_SIZE - DSS_BLOCK_HEADER_SIZE;
 const DSS_SP_FRAME_SIZE: usize = 42;
 
 struct BlockInfo {
@@ -16,6 +17,40 @@ struct BlockInfo {
     payload: Vec<u8>,
 }
 
+impl BlockInfo {
+    fn parse(block: &[u8]) -> Self {
+        let swap = ((block[0] >> 7) & 1) as usize;
+        Self {
+            frame_count: block[2] as usize,
+            swap,
+            cont_size: (2 * block[1] as usize + 2 * swap).saturating_sub(DSS_BLOCK_HEADER_SIZE),
+            payload: block[DSS_BLOCK_HEADER_SIZE..DSS_BLOCK_SIZE].to_vec(),
+        }
+    }
+
+    /// Whether all declared frames fit in the payload (see `demux_dss`).
+    fn is_compact(&self) -> bool {
+        self.frame_count > 0
+            && self.frame_count * DSS_SP_FRAME_SIZE + self.cont_size <= DSS_BLOCK_PAYLOAD
+    }
+
+    /// Stream bytes used by the frames that start in this block.
+    fn frame_bytes(&self) -> usize {
+        (0..self.frame_count)
+            .map(|i| packet_read_size(self.swap ^ (i & 1)))
+            .sum()
+    }
+}
+
+/// Stream bytes consumed by one packet in the given swap state.
+fn packet_read_size(swap: usize) -> usize {
+    if swap != 0 {
+        DSS_SP_FRAME_SIZE - 2
+    } else {
+        DSS_SP_FRAME_SIZE
+    }
+}
+
 pub fn demux_dss(data: &[u8]) -> Result<(Vec<Vec<u8>>, usize)> {
     if data.len() < 4 || data[1..4] != *b"dss" || (data[0] != 2 && data[0] != 3) {
         return Err(DecodeError::NotDss(std::path::PathBuf::from("<bytes>")));
@@ -23,27 +58,19 @@ pub fn demux_dss(data: &[u8]) -> Result<(Vec<Vec<u8>>, usize)> {
 
     let version = data[0] as usize;
     let header_size = version * DSS_BLOCK_SIZE;
-    let num_blocks = (data.len() - header_size) / DSS_BLOCK_SIZE;
+    let num_blocks = data.len().saturating_sub(header_size) / DSS_BLOCK_SIZE;
+    if num_blocks == 0 {
+        return Err(DecodeError::Truncated("DSS audio block".to_string()));
+    }
 
     let mut blocks = Vec::with_capacity(num_blocks);
     let mut total_frames: usize = 0;
 
     for bi in 0..num_blocks {
         let bstart = header_size + bi * DSS_BLOCK_SIZE;
-        let byte0 = data[bstart];
-        let byte1 = data[bstart + 1] as usize;
-        let frame_count = data[bstart + 2] as usize;
-        let blk_swap = ((byte0 >> 7) & 1) as usize;
-        let cont_size = (2 * byte1 + 2 * blk_swap).saturating_sub(DSS_BLOCK_HEADER_SIZE);
-        let payload_end = bstart + DSS_BLOCK_SIZE;
-        let payload = data[bstart + DSS_BLOCK_HEADER_SIZE..payload_end].to_vec();
-        blocks.push(BlockInfo {
-            frame_count,
-            swap: blk_swap,
-            cont_size,
-            payload,
-        });
-        total_frames += frame_count;
+        let block = BlockInfo::parse(&data[bstart..bstart + DSS_BLOCK_SIZE]);
+        total_frames += block.frame_count;
+        blocks.push(block);
     }
 
     // Build stream: for empty blocks, only include continuation bytes.
@@ -59,21 +86,7 @@ pub fn demux_dss(data: &[u8]) -> Result<(Vec<Vec<u8>>, usize)> {
     // a normal partial end and is treated as full (padding never reached
     // because the frame walk stops at total_frames). See libavformat/dss.c
     // dss_block_payload_fits / dss_align_after_compact_block.
-    const DSS_BLOCK_PAYLOAD: usize = DSS_BLOCK_SIZE - DSS_BLOCK_HEADER_SIZE;
-    let frame_bytes = |fc: usize, start_swap: usize| -> usize {
-        let mut n = 0;
-        for i in 0..fc {
-            n += if (start_swap ^ (i & 1)) != 0 {
-                DSS_SP_FRAME_SIZE - 2
-            } else {
-                DSS_SP_FRAME_SIZE
-            };
-        }
-        n
-    };
-    let is_compact =
-        |fc: usize, poff: usize| fc > 0 && fc * DSS_SP_FRAME_SIZE + poff <= DSS_BLOCK_PAYLOAD;
-
+    //
     // Each reset position carries (new_swap, reset_swap_byte). Empty-block
     // boundaries clear the carried swap byte (matching the DLL's empty-block
     // path); compact-block realignments preserve it, or the first swap=1 frame
@@ -92,16 +105,13 @@ pub fn demux_dss(data: &[u8]) -> Result<(Vec<Vec<u8>>, usize)> {
             stream.extend_from_slice(&payload[..cs]);
             pos += cs;
             // Find next non-empty block and record its swap state
-            for nbi in (bi + 1)..blocks.len() {
-                if blocks[nbi].frame_count > 0 {
-                    swap_reset_positions.insert(pos, (blocks[nbi].swap, true));
-                    break;
-                }
+            if let Some(next) = blocks[bi + 1..].iter().find(|b| b.frame_count > 0) {
+                swap_reset_positions.insert(pos, (next.swap, true));
             }
             skip_next_poff = false;
-        } else if is_compact(blocks[bi].frame_count, poff) && bi + 1 < blocks.len() {
+        } else if blocks[bi].is_compact() && bi + 1 < blocks.len() {
             // Mid-stream compact block: real frames then padding.
-            let own = frame_bytes(blocks[bi].frame_count, blocks[bi].swap);
+            let own = blocks[bi].frame_bytes();
             if skip_next_poff {
                 // Previous block ended clean: leading poff bytes are spurious.
                 let start = poff.min(payload.len());
@@ -181,19 +191,29 @@ pub fn demux_dss(data: &[u8]) -> Result<(Vec<Vec<u8>>, usize)> {
     Ok((frame_packets, total_frames))
 }
 
+/// Incremental counterpart of `demux_dss`; yields the same frames.
+///
+/// Whether a block is a mid-stream compact block depends on another block
+/// following it, so such blocks are held back until the next one arrives.
+/// Stream positions are absolute; `stream_buf` starts at `stream_base`.
 pub(crate) struct DssSpStreamDemuxer {
     header_size: usize,
     header_complete: bool,
     block_buf: Vec<u8>,
+    held_block: Option<BlockInfo>,
     stream_buf: Vec<u8>,
+    stream_base: usize,
     stream_pos: usize,
     pending_frames: usize,
     swap: usize,
     swap_byte: u8,
     have_initial_swap: bool,
-    stream_end_pos: usize,
-    pending_reset_positions: Vec<usize>,
-    scheduled_resets: VecDeque<(usize, usize)>,
+    skip_next_poff: bool,
+    /// Ends of empty blocks, waiting for the swap state of the next block with
+    /// frames.
+    unresolved_resets: Vec<usize>,
+    /// Position -> (new swap state, whether to clear the carried swap byte).
+    swap_resets: BTreeMap<usize, (usize, bool)>,
 }
 
 impl DssSpStreamDemuxer {
@@ -202,15 +222,17 @@ impl DssSpStreamDemuxer {
             header_size: version as usize * DSS_BLOCK_SIZE,
             header_complete: false,
             block_buf: Vec::new(),
+            held_block: None,
             stream_buf: Vec::new(),
+            stream_base: 0,
             stream_pos: 0,
             pending_frames: 0,
             swap: 0,
             swap_byte: 0,
             have_initial_swap: false,
-            stream_end_pos: 0,
-            pending_reset_positions: Vec::new(),
-            scheduled_resets: VecDeque::new(),
+            skip_next_poff: false,
+            unresolved_resets: Vec::new(),
+            swap_resets: BTreeMap::new(),
         }
     }
 
@@ -232,8 +254,9 @@ impl DssSpStreamDemuxer {
 
         self.block_buf.extend_from_slice(&data[offset..]);
         while self.block_buf.len() >= DSS_BLOCK_SIZE {
-            let block: Vec<u8> = self.block_buf.drain(..DSS_BLOCK_SIZE).collect();
-            self.process_block(&block, &mut frames);
+            let block = BlockInfo::parse(&self.block_buf[..DSS_BLOCK_SIZE]);
+            self.block_buf.drain(..DSS_BLOCK_SIZE);
+            self.process_block(block, &mut frames);
         }
 
         Ok(frames)
@@ -249,10 +272,13 @@ impl DssSpStreamDemuxer {
         if !self.block_buf.is_empty() {
             return Err(DecodeError::Truncated("DSS block".to_string()));
         }
+        let mut frames = Vec::new();
+        self.release_held_block(None);
+        self.emit_frames(&mut frames, false);
         if self.pending_frames > 0 {
             return Err(DecodeError::Truncated("DSS SP frame".to_string()));
         }
-        Ok(Vec::new())
+        Ok(frames)
     }
 
     pub(crate) fn finish_lenient(&mut self) -> Result<Vec<Vec<u8>>> {
@@ -265,142 +291,131 @@ impl DssSpStreamDemuxer {
 
         self.block_buf.clear();
 
-        let mut frames = Vec::with_capacity(self.pending_frames);
-        while self.pending_frames > 0 {
-            while let Some(&(reset_pos, new_swap)) = self.scheduled_resets.front() {
-                if self.stream_pos != reset_pos {
-                    break;
-                }
-                self.swap = new_swap;
-                self.swap_byte = 0;
-                self.scheduled_resets.pop_front();
-            }
-
-            let needed = if self.swap != 0 { 40 } else { DSS_SP_FRAME_SIZE };
-            frames.push(self.extract_packet_padded(needed));
-            self.pending_frames -= 1;
-            self.compact_stream();
-        }
-
+        let mut frames = Vec::new();
+        self.release_held_block(None);
+        self.emit_frames(&mut frames, true);
         Ok(frames)
     }
 
-    fn process_block(&mut self, block: &[u8], frames: &mut Vec<Vec<u8>>) {
-        let byte0 = block[0];
-        let byte1 = block[1] as usize;
-        let frame_count = block[2] as usize;
-        let blk_swap = ((byte0 >> 7) & 1) as usize;
-        let cont_size = (2 * byte1 + 2 * blk_swap).saturating_sub(DSS_BLOCK_HEADER_SIZE);
-        let payload = &block[DSS_BLOCK_HEADER_SIZE..];
-
+    fn process_block(&mut self, block: BlockInfo, frames: &mut Vec<Vec<u8>>) {
         if !self.have_initial_swap {
-            self.swap = blk_swap;
+            self.swap = block.swap;
             self.have_initial_swap = true;
         }
 
-        if frame_count == 0 {
-            let cs = cont_size.min(payload.len());
-            self.stream_buf.extend_from_slice(&payload[..cs]);
-            self.stream_end_pos += cs;
-            self.pending_reset_positions.push(self.stream_end_pos);
+        self.release_held_block(Some(block.swap));
+        if block.is_compact() {
+            self.held_block = Some(block);
         } else {
-            if !self.pending_reset_positions.is_empty() {
-                for pos in self.pending_reset_positions.drain(..) {
-                    self.scheduled_resets.push_back((pos, blk_swap));
-                }
-            }
-            self.stream_buf.extend_from_slice(payload);
-            self.stream_end_pos += payload.len();
-            self.pending_frames += frame_count;
+            self.append_block(block, None);
         }
-
-        self.emit_available_frames(frames);
+        self.emit_frames(frames, false);
     }
 
-    fn emit_available_frames(&mut self, frames: &mut Vec<Vec<u8>>) {
-        while self.pending_frames > 0 {
-            while let Some(&(reset_pos, new_swap)) = self.scheduled_resets.front() {
-                if self.stream_pos != reset_pos {
-                    break;
-                }
-                self.swap = new_swap;
-                self.swap_byte = 0;
-                self.scheduled_resets.pop_front();
-            }
+    /// Append the held block, if any. `next_swap` is the swap state of the block
+    /// that follows it, or `None` when it is the last block.
+    fn release_held_block(&mut self, next_swap: Option<usize>) {
+        if let Some(block) = self.held_block.take() {
+            self.append_block(block, next_swap);
+        }
+    }
 
-            let needed = if self.swap != 0 {
-                40
-            } else {
-                DSS_SP_FRAME_SIZE
-            };
-            if self.available_stream() < needed {
+    /// Append a block to the stream. `compact_next_swap` is set for mid-stream
+    /// compact blocks. The cases mirror those in `demux_dss`.
+    fn append_block(&mut self, block: BlockInfo, compact_next_swap: Option<usize>) {
+        let pos = self.stream_end();
+        let poff = block.cont_size.min(block.payload.len());
+
+        if block.frame_count == 0 {
+            self.stream_buf.extend_from_slice(&block.payload[..poff]);
+            self.unresolved_resets.push(self.stream_end());
+            self.skip_next_poff = false;
+            return;
+        }
+
+        for reset_pos in self.unresolved_resets.drain(..) {
+            self.swap_resets.insert(reset_pos, (block.swap, true));
+        }
+        self.pending_frames += block.frame_count;
+
+        let end = match compact_next_swap {
+            Some(_) => (poff + block.frame_bytes()).min(block.payload.len()),
+            None => block.payload.len(),
+        };
+        if self.skip_next_poff {
+            self.stream_buf.extend_from_slice(&block.payload[poff..end]);
+            self.swap_resets.insert(pos, (block.swap, false));
+        } else {
+            self.stream_buf.extend_from_slice(&block.payload[..end]);
+            if compact_next_swap.is_some() {
+                self.swap_resets.insert(pos + poff, (block.swap, false));
+            }
+        }
+        if let Some(next_swap) = compact_next_swap {
+            self.swap_resets
+                .insert(self.stream_end(), (next_swap, false));
+        }
+        self.skip_next_poff = compact_next_swap.is_some();
+    }
+
+    /// Extract declared frames. At the end of the input (`pad`), frames running
+    /// past the stream are zero-padded; before that they wait for more data.
+    fn emit_frames(&mut self, frames: &mut Vec<Vec<u8>>, pad: bool) {
+        while self.pending_frames > 0 {
+            let reset = self.swap_resets.get(&self.stream_pos).copied();
+            let read_size = packet_read_size(reset.map_or(self.swap, |(swap, _)| swap));
+
+            // Resets are only ever added at or after the current stream end, so
+            // they are final for any frame whose data is present, except where
+            // an empty block still waits for the next swap state.
+            let waiting_for_swap = self
+                .unresolved_resets
+                .first()
+                .is_some_and(|&pos| pos <= self.stream_pos);
+            if !pad && (waiting_for_swap || self.stream_pos + read_size > self.stream_end()) {
                 break;
             }
 
-            frames.push(self.extract_packet(needed));
+            if let Some((swap, clear_swap_byte)) = reset {
+                self.swap = swap;
+                if clear_swap_byte {
+                    self.swap_byte = 0;
+                }
+            }
+            frames.push(self.extract_packet(read_size));
             self.pending_frames -= 1;
-            self.compact_stream();
         }
+
+        let consumed = self.stream_pos.min(self.stream_end()) - self.stream_base;
+        self.stream_buf.drain(..consumed);
+        self.stream_base += consumed;
+        self.swap_resets = self.swap_resets.split_off(&self.stream_pos);
+    }
+
+    fn stream_end(&self) -> usize {
+        self.stream_base + self.stream_buf.len()
     }
 
     fn extract_packet(&mut self, read_size: usize) -> Vec<u8> {
-        let mut pkt = [0u8; DSS_SP_FRAME_SIZE + 1];
-        let end = self.stream_pos + read_size;
-        let chunk = self.stream_buf[self.stream_pos..end].to_vec();
-        self.fill_packet(&mut pkt, chunk);
-        self.stream_pos = end;
-        pkt[..DSS_SP_FRAME_SIZE].to_vec()
-    }
+        let start = (self.stream_pos - self.stream_base).min(self.stream_buf.len());
+        let end = (start + read_size).min(self.stream_buf.len());
+        let chunk = &self.stream_buf[start..end];
 
-    fn extract_packet_padded(&mut self, read_size: usize) -> Vec<u8> {
-        let take = read_size.min(self.available_stream());
-        let end = self.stream_pos + take;
-        let chunk = self.stream_buf[self.stream_pos..end].to_vec();
         let mut pkt = [0u8; DSS_SP_FRAME_SIZE + 1];
-        self.fill_packet(&mut pkt, chunk);
-        self.stream_pos = end;
-        pkt[..DSS_SP_FRAME_SIZE].to_vec()
-    }
-
-    fn fill_packet(&mut self, pkt: &mut [u8; DSS_SP_FRAME_SIZE + 1], chunk: Vec<u8>) {
         if self.swap != 0 {
-            pkt[3..3 + chunk.len()].copy_from_slice(&chunk);
+            pkt[3..3 + chunk.len()].copy_from_slice(chunk);
             for i in (0..DSS_SP_FRAME_SIZE - 2).step_by(2) {
                 pkt[i] = pkt[i + 4];
             }
-            pkt[DSS_SP_FRAME_SIZE] = 0;
             pkt[1] = self.swap_byte;
         } else {
-            pkt[..chunk.len()].copy_from_slice(&chunk);
+            pkt[..chunk.len()].copy_from_slice(chunk);
             self.swap_byte = pkt[DSS_SP_FRAME_SIZE - 2];
         }
         pkt[DSS_SP_FRAME_SIZE - 2] = 0;
         self.swap ^= 1;
-    }
-
-    fn available_stream(&self) -> usize {
-        self.stream_buf.len().saturating_sub(self.stream_pos)
-    }
-
-    fn compact_stream(&mut self) {
-        if self.stream_pos == 0 {
-            return;
-        }
-        if self.stream_pos >= self.stream_buf.len() {
-            self.stream_buf.clear();
-            self.stream_pos = 0;
-            return;
-        }
-        self.stream_buf.drain(..self.stream_pos);
-        let consumed = self.stream_pos;
-        self.stream_pos = 0;
-        for pos in &mut self.pending_reset_positions {
-            *pos = pos.saturating_sub(consumed);
-        }
-        for (pos, _) in &mut self.scheduled_resets {
-            *pos = pos.saturating_sub(consumed);
-        }
-        self.stream_end_pos = self.stream_end_pos.saturating_sub(consumed);
+        self.stream_pos += read_size;
+        pkt[..DSS_SP_FRAME_SIZE].to_vec()
     }
 }
 
@@ -468,6 +483,58 @@ mod tests {
     }
 
     #[test]
+    fn test_dss_stream_demux_compact_block_matches_batch() {
+        let mut data = vec![0u8; 2 * DSS_BLOCK_SIZE];
+        data[0] = 2;
+        data[1..4].copy_from_slice(b"dss");
+        data.extend_from_slice(&make_dss_block(0, 0, 13, 0x10));
+        data.extend_from_slice(&make_dss_block(1, 17, 5, 0x40)); // pause: padding follows
+        data.extend_from_slice(&make_dss_block(0, 9, 12, 0x80));
+        data.extend_from_slice(&make_dss_block(0, 9, 3, 0xC0));
+
+        let (expected, _) = demux_dss(&data).unwrap();
+        let mut demuxer = DssSpStreamDemuxer::new(2);
+        let actual = collect_frames(&mut demuxer, &data, 127);
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_dss_stream_demux_matches_batch_for_random_block_layouts() {
+        let mut state = 1u32;
+        let mut random = |limit: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % limit
+        };
+
+        for case in 0..2000 {
+            let mut data = vec![0u8; 2 * DSS_BLOCK_SIZE];
+            data[0] = 2;
+            data[1..4].copy_from_slice(b"dss");
+            for _ in 0..1 + random(12) {
+                let frame_count = [0, 0, 1, 5, 11, 12, 12, 13, 14][random(9) as usize];
+                // Mostly plausible offsets, sometimes any value.
+                let byte1 = if random(8) == 0 { random(256) } else { random(25) };
+                data.extend_from_slice(&make_dss_block(
+                    random(2) as u8,
+                    byte1 as u8,
+                    frame_count,
+                    random(256) as u8,
+                ));
+            }
+
+            let (expected, _) = demux_dss(&data).unwrap();
+            let mut demuxer = DssSpStreamDemuxer::new(2);
+            let mut actual = Vec::new();
+            for chunk in data.chunks(1 + random(1500) as usize) {
+                actual.extend(demuxer.push(chunk).unwrap());
+            }
+            actual.extend(demuxer.finish_lenient().unwrap());
+            assert_eq!(actual, expected, "case {case}");
+        }
+    }
+
+    #[test]
     fn test_dss_demux_overdeclared_frames_no_panic() {
         // A block that declares more frames than its payload holds makes the
         // frame walk run past the end of the assembled stream; the trailing
@@ -481,6 +548,17 @@ mod tests {
         assert_eq!(total, 14);
         assert_eq!(frames.len(), 14);
         assert!(frames.iter().all(|f| f.len() == DSS_SP_FRAME_SIZE));
+    }
+
+    #[test]
+    fn test_dss_demux_without_complete_block_is_an_error() {
+        let mut data = vec![0u8; 3 * DSS_BLOCK_SIZE - 1];
+        data[0] = 2;
+        data[1..4].copy_from_slice(b"dss");
+        for len in [4, 100, 2 * DSS_BLOCK_SIZE, data.len()] {
+            let err = demux_dss(&data[..len]).unwrap_err();
+            assert!(matches!(err, DecodeError::Truncated(_)), "length {len}");
+        }
     }
 
     #[test]

@@ -248,8 +248,8 @@ impl DssSpDecoder {
         // streams (repack==0) use the plain combinatorial table; repack streams
         // (0a8/DS23 clean CELP; some 4bed frames) try an alternate placement
         // decode first and fall back to the table via a sticky latch.
-        for j in 0..SUBFRAMES {
-            let combined = subframes[j].combined_pulse_pos;
+        for sf in &mut subframes {
+            let combined = sf.combined_pulse_pos;
             if combined < C72_BINOMIALS[7] {
                 if self.repack {
                     let mut cp = combined;
@@ -259,29 +259,29 @@ impl DssSpDecoder {
                         self.repack_pulse_tbl = false;
                     }
                     if self.repack_pulse_tbl {
-                        decode_pulse_pos_table(cp, &mut subframes[j].pulse_pos);
+                        decode_pulse_pos_table(cp, &mut sf.pulse_pos);
                     } else {
                         let mut alt = [0usize; 7];
                         if decode_pulse_pos_alt(cp, &mut alt) {
-                            subframes[j].pulse_pos = alt;
+                            sf.pulse_pos = alt;
                         } else {
                             self.repack_pulse_tbl = true;
-                            decode_pulse_pos_table(cp, &mut subframes[j].pulse_pos);
+                            decode_pulse_pos_table(cp, &mut sf.pulse_pos);
                         }
                     }
                 } else if self.pulse_dec_mode {
-                    decode_pulse_pos_table(combined, &mut subframes[j].pulse_pos);
+                    decode_pulse_pos_table(combined, &mut sf.pulse_pos);
                 }
             } else {
                 self.pulse_dec_mode = false;
                 let mut c72 = C72_BINOMIALS;
-                subframes[j].pulse_pos[6] = 0;
+                sf.pulse_pos[6] = 0;
                 let mut index = 6usize;
                 let mut cp = combined;
                 for i in (0..=71i32).rev() {
                     if c72[index] <= cp {
                         cp -= c72[index];
-                        subframes[j].pulse_pos[6 - index] = i as usize;
+                        sf.pulse_pos[6 - index] = i as usize;
                         if index == 0 {
                             break;
                         }
@@ -304,23 +304,23 @@ impl DssSpDecoder {
         pitch_lag[0] = ((combined_pitch % 151) + 36) as usize;
         let mut cp = combined_pitch / 151;
 
-        for i in 1..SUBFRAMES - 1 {
-            pitch_lag[i] = (cp % 48) as usize;
+        for lag in &mut pitch_lag[1..SUBFRAMES - 1] {
+            *lag = (cp % 48) as usize;
             cp /= 48;
         }
         pitch_lag[SUBFRAMES - 1] = cp.min(47) as usize;
 
         // Convert delta pitch to absolute
         let mut pl = pitch_lag[0];
-        for i in 1..SUBFRAMES {
+        for lag in &mut pitch_lag[1..] {
             if pl > 162 {
-                pitch_lag[i] += 162 - 23;
+                *lag += 162 - 23;
             } else {
                 let tmp = pl.saturating_sub(23);
                 let tmp = tmp.max(36);
-                pitch_lag[i] += tmp;
+                *lag += tmp;
             }
-            pl = pitch_lag[i];
+            pl = *lag;
         }
 
         (filter_idx, sf_adaptive_gain, pitch_lag, subframes)
@@ -381,9 +381,8 @@ impl DssSpDecoder {
             }
         }
 
-        for i in 0..SUBFRAME_SIZE {
-            let tmp = (gain * self.vector_buf[i]) >> 11;
-            self.vector_buf[i] = clip_sinc_pcm(tmp);
+        for v in &mut self.vector_buf {
+            *v = clip_sinc_pcm((gain * *v) >> 11);
         }
     }
 
@@ -523,9 +522,7 @@ impl DssSpDecoder {
         for i in 0..6 {
             self.excitation[i] = self.excitation[288 + i];
         }
-        for i in 0..288 {
-            self.excitation[6 + i] = working_flat[i];
-        }
+        self.excitation[6..].copy_from_slice(working_flat);
 
         let mut output = Vec::with_capacity(OUTPUT_SAMPLES);
         let mut offset = 6usize;

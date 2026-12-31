@@ -238,14 +238,14 @@ impl Ds2QpDecoder {
 
             let mut adaptive_exc = [0.0f64; SUBFRAME_SIZE];
             let mem_len = self.pitch_memory.len();
-            for i in 0..SUBFRAME_SIZE {
+            for (i, sample) in adaptive_exc.iter_mut().enumerate() {
                 let mem_idx = if pitch < SUBFRAME_SIZE {
                     mem_len - pitch + (i % pitch)
                 } else {
                     mem_len - pitch + i
                 };
                 if mem_idx < mem_len {
-                    adaptive_exc[i] = self.pitch_memory[mem_idx];
+                    *sample = self.pitch_memory[mem_idx];
                 }
             }
 

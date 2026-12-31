@@ -10,14 +10,16 @@ pub fn resample(
         return Ok(samples.to_vec());
     }
 
-    use rubato::{FftFixedInOut, Resampler};
+    use rubato::audioadapter_buffers::direct::InterleavedSlice;
+    use rubato::{Fft, FixedSync, Resampler};
 
     let chunk_size = 1024;
-    let mut resampler = FftFixedInOut::<f64>::new(
+    let mut resampler = Fft::<f64>::new(
         from_rate as usize,
         to_rate as usize,
         chunk_size,
         1, // mono
+        FixedSync::Both,
     )
     .map_err(|e| DecodeError::Resample(e.to_string()))?;
 
@@ -32,13 +34,13 @@ pub fn resample(
         // Pad with zeros if needed
         chunk.resize(input_frames_needed, 0.0);
 
+        let input = InterleavedSlice::new(&chunk, 1, input_frames_needed)
+            .map_err(|e| DecodeError::Resample(e.to_string()))?;
         let result = resampler
-            .process(&[chunk], None)
+            .process(&input, None)
             .map_err(|e| DecodeError::Resample(e.to_string()))?;
 
-        if !result.is_empty() {
-            output.extend_from_slice(&result[0]);
-        }
+        output.extend(result.take_data());
 
         pos += input_frames_needed;
     }

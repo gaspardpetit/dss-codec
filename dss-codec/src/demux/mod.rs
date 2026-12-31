@@ -2,7 +2,9 @@ pub mod dss;
 pub mod ds2;
 pub mod grundig;
 
-use crate::demux::ds2::{detect_ds2_audio_start, detect_ds2_format_type};
+use crate::demux::ds2::{
+    detect_ds2_audio_start, detect_ds2_format_type, detect_ds2_format_type_in_prefix,
+};
 
 /// Detected audio format
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,12 +67,7 @@ pub fn detect_format(data: &[u8]) -> Option<AudioFormat> {
         return Some(AudioFormat::DssSp);
     }
     if data[..4] == *b"\x03enc" && data.len() > 0x604 {
-        let format_type = data[0x600 + 4];
-        return Some(match format_type {
-            7 => AudioFormat::Ds2Qp7,
-            6 => AudioFormat::Ds2Qp,
-            _ => AudioFormat::Ds2Sp,
-        });
+        return Some(ds2_format(data[0x600 + 4]));
     }
     if matches!(&data[..4], b"\x03ds2" | b"\x01ds2" | b"\x07ds2") && data.len() > 0x604 {
         let header_size = detect_ds2_audio_start(data);
@@ -78,13 +75,28 @@ pub fn detect_format(data: &[u8]) -> Option<AudioFormat> {
             return None;
         }
         let format_type = detect_ds2_format_type(data, header_size);
-        return Some(match format_type {
-            7 => AudioFormat::Ds2Qp7,
-            6 => AudioFormat::Ds2Qp,
-            _ => AudioFormat::Ds2Sp,
-        });
+        return Some(ds2_format(format_type));
     }
     None
+}
+
+/// Detect format from the start of a file that is still being received.
+///
+/// Unlike [`detect_format`], this returns `None` for DS2 input until enough
+/// audio blocks have arrived for the result to match that of the whole file.
+pub(crate) fn detect_format_in_prefix(data: &[u8]) -> Option<AudioFormat> {
+    if matches!(data.get(..4)?, b"\x03ds2" | b"\x01ds2" | b"\x07ds2") {
+        return detect_ds2_format_type_in_prefix(data).map(ds2_format);
+    }
+    detect_format(data)
+}
+
+fn ds2_format(format_type: u8) -> AudioFormat {
+    match format_type {
+        7 => AudioFormat::Ds2Qp7,
+        6 => AudioFormat::Ds2Qp,
+        _ => AudioFormat::Ds2Sp,
+    }
 }
 
 #[cfg(test)]

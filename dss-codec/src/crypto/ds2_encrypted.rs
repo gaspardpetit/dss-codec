@@ -204,7 +204,7 @@ impl PayloadDecryptState {
         let start = (self.round_count() + 2) * 0x10;
         let source = &self.blob[start..start + 16];
         let mut words = [0u32; 8];
-        for (i, chunk) in source.chunks_exact(4).enumerate() {
+        for (i, chunk) in source.as_chunks::<4>().0.iter().enumerate() {
             words[i] = load_be32(chunk);
         }
         words[4] = words[1];
@@ -414,7 +414,7 @@ fn mix_password(password: &[u8], aux_16: &[u8; 16]) -> Result<[u8; 16]> {
 }
 
 fn swap_adjacent_bytes(bytes: &mut [u8]) {
-    for pair in bytes.chunks_exact_mut(2) {
+    for pair in bytes.as_chunks_mut::<2>().0 {
         pair.swap(0, 1);
     }
 }
@@ -431,7 +431,7 @@ fn decrypt_body_self_rekey(
         )));
     }
 
-    for chunk in body.chunks_exact_mut(16) {
+    for chunk in body.as_chunks_mut::<16>().0 {
         if state.block_byte_index() == 0x10 {
             let plaintext = aes_decrypt_block(state, chunk)?;
             state.current_block_mut().copy_from_slice(&plaintext);

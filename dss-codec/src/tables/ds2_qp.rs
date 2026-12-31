@@ -1,5 +1,5 @@
-/// DS2 QP reflection coefficient codebook (16 coefficients).
-/// Extracted from AudioSDK DLL via Ghidra + ds2_qp_codebook.npz.
+//! DS2 QP reflection coefficient codebook (16 coefficients).
+//! Extracted from AudioSDK DLL via Ghidra + ds2_qp_codebook.npz.
 
 pub const QP_CODEBOOK_0: [f64; 128] = [
     -9.986247563e-01, -9.976608878e-01, -9.965988686e-01, -9.955647541e-01,

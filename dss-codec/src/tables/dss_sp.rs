@@ -1,4 +1,4 @@
-/// DSS SP codec tables from FFmpeg dss_sp.c
+//! DSS SP codec tables from FFmpeg dss_sp.c
 
 /// Combinatorial table for pulse position decoding [8][72]
 pub const COMBINATORIAL_TABLE: [[i64; 72]; 8] = [

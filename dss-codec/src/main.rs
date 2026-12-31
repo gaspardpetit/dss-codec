@@ -2,7 +2,7 @@ use clap::Parser;
 use dss_codec::output::OutputConfig;
 use dss_codec::EncryptionInfo;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "dss-decode", about = "Decode DSS/DS2 audio files")]
@@ -15,8 +15,8 @@ struct Cli {
     #[arg(short = 'O', long)]
     output_file: Option<PathBuf>,
 
-    /// Output format
-    #[arg(short = 'f', long, default_value = "wav")]
+    /// Output format (only WAV is supported)
+    #[arg(short = 'f', long, default_value = "wav", value_parser = ["wav"], ignore_case = true)]
     format: String,
 
     /// Output sample rate (default: native)
@@ -67,7 +67,8 @@ fn main() {
         bit_depth: cli.bits,
         channels: cli.channels,
     };
-    let password = resolve_password(cli.password.as_deref());
+    let env_password = env::var("DSS_CODEC_PASSWORD").ok();
+    let password = resolve_password(cli.password.as_deref(), env_password.as_deref());
 
     for input_path in &cli.input {
         let output_path = if cli.decrypt {
@@ -89,6 +90,15 @@ fn main() {
         } else {
             make_output_path(input_path, cli.output_dir.as_deref(), &cli.format)
         };
+
+        if let Some(source) = overwritten_input(&output_path, &cli.input) {
+            eprintln!(
+                "Error: output {} would overwrite input {}",
+                output_path.display(),
+                source.display()
+            );
+            std::process::exit(1);
+        }
 
         if !cli.quiet {
             eprintln!(
@@ -148,14 +158,25 @@ fn main() {
     }
 }
 
-fn resolve_password(cli_password: Option<&str>) -> Option<Vec<u8>> {
+fn resolve_password(cli_password: Option<&str>, env_password: Option<&str>) -> Option<Vec<u8>> {
     cli_password
-        .map(str::as_bytes)
-        .map(|bytes| bytes.to_vec())
-        .or_else(|| env::var("DSS_CODEC_PASSWORD").ok().map(|value| value.into_bytes()))
+        .or(env_password)
+        .map(|password| password.as_bytes().to_vec())
 }
 
-fn make_output_path(input: &PathBuf, output_dir: Option<&std::path::Path>, ext: &str) -> PathBuf {
+/// Return the input file that writing to `output` would destroy, if any.
+///
+/// Paths are canonicalized so that relative paths and symlinks are caught. An
+/// output that does not exist yet cannot be an input.
+fn overwritten_input<'a>(output: &Path, inputs: &'a [PathBuf]) -> Option<&'a Path> {
+    let output = output.canonicalize().ok()?;
+    inputs
+        .iter()
+        .find(|input| input.canonicalize().is_ok_and(|input| input == output))
+        .map(PathBuf::as_path)
+}
+
+fn make_output_path(input: &Path, output_dir: Option<&Path>, ext: &str) -> PathBuf {
     let stem = input.file_stem().unwrap_or_default();
     let filename = format!("{}.{}", stem.to_string_lossy(), ext);
     if let Some(dir) = output_dir {
@@ -165,7 +186,7 @@ fn make_output_path(input: &PathBuf, output_dir: Option<&std::path::Path>, ext: 
     }
 }
 
-fn make_decrypt_output_path(input: &PathBuf, output_dir: Option<&std::path::Path>) -> PathBuf {
+fn make_decrypt_output_path(input: &Path, output_dir: Option<&Path>) -> PathBuf {
     let stem = input.file_stem().unwrap_or_default();
     let ext = input.extension().and_then(|ext| ext.to_str()).unwrap_or("bin");
     let filename = format!("{}.decrypted.{}", stem.to_string_lossy(), ext);
@@ -176,7 +197,7 @@ fn make_decrypt_output_path(input: &PathBuf, output_dir: Option<&std::path::Path
     }
 }
 
-fn print_info(path: &PathBuf, _quiet: bool) {
+fn print_info(path: &Path, _quiet: bool) {
     match dss_codec::inspect_file(path) {
         Ok(info) => match info.encryption {
             EncryptionInfo::None => println!(
@@ -211,30 +232,50 @@ fn print_info(path: &PathBuf, _quiet: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{make_decrypt_output_path, resolve_password};
+    use super::{make_decrypt_output_path, overwritten_input, resolve_password, Cli};
+    use clap::Parser;
     use std::env;
     use std::path::PathBuf;
 
     #[test]
     fn resolve_password_prefers_cli_over_env() {
-        unsafe {
-            env::set_var("DSS_CODEC_PASSWORD", "env-secret");
-        }
-        assert_eq!(resolve_password(Some("cli-secret")), Some(b"cli-secret".to_vec()));
-        unsafe {
-            env::remove_var("DSS_CODEC_PASSWORD");
-        }
+        assert_eq!(
+            resolve_password(Some("cli-secret"), Some("env-secret")),
+            Some(b"cli-secret".to_vec())
+        );
     }
 
     #[test]
     fn resolve_password_falls_back_to_env() {
-        unsafe {
-            env::set_var("DSS_CODEC_PASSWORD", "env-secret");
-        }
-        assert_eq!(resolve_password(None), Some(b"env-secret".to_vec()));
-        unsafe {
-            env::remove_var("DSS_CODEC_PASSWORD");
-        }
+        assert_eq!(
+            resolve_password(None, Some("env-secret")),
+            Some(b"env-secret".to_vec())
+        );
+        assert_eq!(resolve_password(None, None), None);
+    }
+
+    #[test]
+    fn format_only_accepts_wav() {
+        assert!(Cli::try_parse_from(["dss-decode", "-f", "wav", "a.ds2"]).is_ok());
+        assert!(Cli::try_parse_from(["dss-decode", "-f", "ds2", "a.ds2"]).is_err());
+    }
+
+    #[test]
+    fn overwritten_input_detects_same_file_through_other_paths() {
+        let dir = env::temp_dir().join(format!("dss_codec_overwrite_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let input = dir.join("a.ds2");
+        std::fs::write(&input, b"source").unwrap();
+        let inputs = [input.clone()];
+
+        assert_eq!(overwritten_input(&input, &inputs), Some(input.as_path()));
+        assert_eq!(
+            overwritten_input(&dir.join("sub/../a.ds2"), &inputs),
+            Some(input.as_path())
+        );
+        assert_eq!(overwritten_input(&dir.join("a.wav"), &inputs), None);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

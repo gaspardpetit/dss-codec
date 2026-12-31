@@ -3,10 +3,12 @@ use crate::codec::ds2_sp::Ds2SpDecoder;
 use crate::codec::dss_sp::DssSpDecoder;
 use crate::codec::grundig_sp::GrundigSpDecoder;
 use crate::crypto::ds2_encrypted::{EncryptedDs2BlockDecryptor, ENCRYPTED_MAGIC};
-use crate::demux::ds2::{demux_ds2, DemuxedDs2, Ds2QpStreamDemuxer, Ds2SpStreamDemuxer};
+use crate::demux::ds2::{
+    demux_ds2, detect_ds2_audio_start, DemuxedDs2, Ds2QpStreamDemuxer, Ds2SpStreamDemuxer,
+};
 use crate::demux::dss::DssSpStreamDemuxer;
 use crate::demux::grundig::GrundigSpStreamDemuxer;
-use crate::demux::{detect_format, AudioFormat};
+use crate::demux::{detect_format, detect_format_in_prefix, AudioFormat};
 use crate::error::{DecodeError, Result};
 
 pub struct StreamingDecoder {
@@ -33,7 +35,7 @@ pub struct DecryptingDecoderStreamer {
 enum DecryptMode {
     Unknown,
     PassThrough,
-    Encrypted(EncryptedDs2BlockDecryptor),
+    Encrypted(Box<EncryptedDs2BlockDecryptor>),
 }
 
 enum ActiveDemuxer {
@@ -44,10 +46,10 @@ enum ActiveDemuxer {
 }
 
 enum ActiveDecoder {
-    Dss(DssSpDecoder),
+    Dss(Box<DssSpDecoder>),
     Ds2Sp(Ds2SpDecoder),
     Ds2Qp(Ds2QpDecoder),
-    Grundig(GrundigSpDecoder),
+    Grundig(Box<GrundigSpDecoder>),
 }
 
 impl StreamingDecoder {
@@ -69,7 +71,7 @@ impl StreamingDecoder {
 
         if self.format.is_none() {
             self.prebuffer.extend_from_slice(bytes);
-            if !self.try_initialize()? {
+            if !self.try_initialize(detect_format_in_prefix)? {
                 return Ok(Vec::new());
             }
 
@@ -91,7 +93,7 @@ impl StreamingDecoder {
                 return Ok(Vec::new());
             }
 
-            if self.try_initialize()? {
+            if self.try_initialize(detect_format)? {
                 let buffered = std::mem::take(&mut self.prebuffer);
                 let mut samples = self.push_active(&buffered)?;
                 samples.extend(self.finish_active()?);
@@ -131,7 +133,7 @@ impl StreamingDecoder {
                 return Ok(Vec::new());
             }
 
-            if self.try_initialize()? {
+            if self.try_initialize(detect_format)? {
                 let buffered = std::mem::take(&mut self.prebuffer);
                 let mut samples = self.push_active(&buffered)?;
                 samples.extend(self.finish_active_lenient()?);
@@ -168,8 +170,10 @@ impl StreamingDecoder {
         self.format.map(|fmt| fmt.native_sample_rate())
     }
 
-    fn try_initialize(&mut self) -> Result<bool> {
-        if let Some(format) = detect_format(&self.prebuffer) {
+    /// Pick the codec from the buffered data. `detect` is `detect_format_in_prefix`
+    /// while more input may follow and `detect_format` once the input is complete.
+    fn try_initialize(&mut self, detect: fn(&[u8]) -> Option<AudioFormat>) -> Result<bool> {
+        if let Some(format) = detect(&self.prebuffer) {
             self.initialize_for_format(format);
             return Ok(true);
         }
@@ -195,10 +199,11 @@ impl StreamingDecoder {
             AudioFormat::DssSp => {
                 let version = self.prebuffer[0];
                 self.demuxer = Some(ActiveDemuxer::Dss(DssSpStreamDemuxer::new(version)));
-                self.decoder = Some(ActiveDecoder::Dss(DssSpDecoder::new()));
+                self.decoder = Some(ActiveDecoder::Dss(Box::default()));
             }
             AudioFormat::Ds2Sp => {
-                self.demuxer = Some(ActiveDemuxer::Ds2Sp(Ds2SpStreamDemuxer::new()));
+                let header_size = detect_ds2_audio_start(&self.prebuffer);
+                self.demuxer = Some(ActiveDemuxer::Ds2Sp(Ds2SpStreamDemuxer::new(header_size)));
                 self.decoder = Some(ActiveDecoder::Ds2Sp(Ds2SpDecoder::new()));
             }
             AudioFormat::Ds2Qp | AudioFormat::Ds2Qp7 => {
@@ -209,7 +214,7 @@ impl StreamingDecoder {
                 let header_blocks = self.prebuffer[0];
                 self.demuxer =
                     Some(ActiveDemuxer::Grundig(GrundigSpStreamDemuxer::new(header_blocks)));
-                self.decoder = Some(ActiveDecoder::Grundig(GrundigSpDecoder::new()));
+                self.decoder = Some(ActiveDecoder::Grundig(Box::default()));
             }
         }
     }
@@ -341,7 +346,7 @@ impl DecryptStreamer {
                     let mut decryptor = EncryptedDs2BlockDecryptor::new(password);
                     let buffered = std::mem::take(&mut self.prebuffer);
                     let plain = decryptor.push(&buffered)?;
-                    self.mode = DecryptMode::Encrypted(decryptor);
+                    self.mode = DecryptMode::Encrypted(Box::new(decryptor));
                     return Ok(plain);
                 }
 
